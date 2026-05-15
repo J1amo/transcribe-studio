@@ -1,0 +1,45 @@
+#!/bin/zsh
+set -euo pipefail
+
+project_dir="${TRANSCRIBE_STUDIO_HOME:-${0:A:h}}"
+script="${project_dir}/transcribe.py"
+python="${project_dir}/.venv/bin/python"
+output_dir="${TRANSCRIBE_OUTPUT_DIR:-${PWD}}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  transcribe-video "VIDEO_URL_OR_LOCAL_FILE" [output.txt]
+
+Examples:
+  transcribe-video "https://youtu.be/..."
+  transcribe-video "https://x.com/user/status/..." my-transcript.txt
+  transcribe-video ~/Movies/local-video.mp4
+  transcribe-video ~/Movies/local-video.mp4 local-transcript.txt
+
+Environment:
+  TRANSCRIBE_OUTPUT_DIR  Optional default output directory.
+  TRANSCRIBE_STUDIO_HOME Optional path to the cloned project directory.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -lt 1 ]]; then
+  usage
+  exit 0
+fi
+
+input="$1"
+mkdir -p "${output_dir}"
+
+if [[ $# -ge 2 ]]; then
+  output="$2"
+  if [[ "${output}" != /* ]]; then
+    output="${output_dir}/${output}"
+  fi
+else
+  timestamp="$(date +%Y%m%d-%H%M%S)"
+  output="${output_dir}/transcript-${timestamp}.txt"
+fi
+
+cd "${project_dir}"
+exec "${python}" "${script}" "${input}" --output "${output}" "${@:3}"

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Transcribe Studio</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="workspace" aria-label="Transcription workspace">
+        <header class="topbar">
+          <div class="brand">
+            <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true">
+              <path d="M8 28h5l4-12 6 22 7-28 6 18h4" />
+              <circle cx="24" cy="24" r="21" />
+            </svg>
+            <div>
+              <h1>Transcribe Studio</h1>
+              <p>URL or local media to text</p>
+            </div>
+          </div>
+          <div class="system-state" id="systemState">Checking</div>
+        </header>
+
+        <div class="layout-grid">
+          <section class="tool-panel" aria-label="Create transcription">
+            <form id="jobForm">
+              <div class="field-group">
+                <label for="urlInput">Video link</label>
+                <div class="input-row">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.2 1.2" />
+                    <path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20.1l1.2-1.2" />
+                  </svg>
+                  <input id="urlInput" name="url" type="url" placeholder="https://youtu.be/... or https://x.com/..." />
+                </div>
+              </div>
+
+              <div class="separator"><span>or</span></div>
+
+              <div class="dropzone" id="dropzone">
+                <input id="fileInput" name="file" type="file" accept="video/*,audio/*" />
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 15V3" />
+                  <path d="m7 8 5-5 5 5" />
+                  <path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" />
+                </svg>
+                <strong>Drop a local video or audio file</strong>
+                <span id="fileName">Click to choose a file</span>
+              </div>
+
+              <p class="source-note">
+                WeChat Channels works best as a local file: save or screen-record the video, then drop it here.
+              </p>
+
+              <label class="model-field">
+                Model
+                <select id="modelInput" name="model">
+                  <option value="whisper-large-v3-turbo" selected>Fast · whisper-large-v3-turbo</option>
+                  <option value="whisper-large-v3">Accuracy · whisper-large-v3</option>
+                </select>
+              </label>
+
+              <div class="settings-grid">
+                <label>
+                  Language
+                  <select id="languageInput" name="language">
+                    <option value="">Auto</option>
+                    <option value="zh">Chinese</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
+                <label>
+                  Chunk length
+                  <select id="chunkInput" name="chunkMinutes">
+                    <option value="15">15 min</option>
+                    <option value="20" selected>20 min</option>
+                    <option value="30">30 min</option>
+                  </select>
+                </label>
+              </div>
+
+              <button class="primary-action" id="submitButton" type="submit">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M5 12h14" />
+                  <path d="m13 6 6 6-6 6" />
+                </svg>
+                Start Transcription
+              </button>
+            </form>
+          </section>
+
+          <section class="result-panel" aria-label="Transcription result">
+            <div class="status-row">
+              <div>
+                <span class="eyebrow">Status</span>
+                <h2 id="stageTitle">Ready</h2>
+              </div>
+              <span class="percent" id="progressLabel">0%</span>
+            </div>
+            <div class="progress-track" aria-hidden="true">
+              <div id="progressBar"></div>
+            </div>
+
+            <div class="actions-row">
+              <button type="button" id="copyButton" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                Copy
+              </button>
+              <a class="download-link disabled" id="downloadLink" href="#" aria-disabled="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 21h14" />
+                </svg>
+                Download
+              </a>
+            </div>
+
+            <textarea id="transcriptOutput" readonly placeholder="Transcript will appear here."></textarea>
+
+            <details class="log-panel" open>
+              <summary>Run log</summary>
+              <pre id="logOutput">No job running.</pre>
+            </details>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <script src="/static/app.js" type="module"></script>
+  </body>
+</html>

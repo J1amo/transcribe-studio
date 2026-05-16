@@ -179,6 +179,26 @@ Logs are written to:
 logs/auto-update.log
 ```
 
+## Start On Login
+
+Install the macOS login item for the web app:
+
+```bash
+./install_autostart.zsh
+```
+
+It starts Transcribe Studio at:
+
+```text
+http://127.0.0.1:8787
+```
+
+Remove the login item:
+
+```bash
+./uninstall_autostart.zsh
+```
+
 ## Supported Sites
 
 Supported URL sources are determined by your installed `yt-dlp` version:

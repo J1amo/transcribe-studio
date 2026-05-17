@@ -208,7 +208,20 @@ def transcribe_job(
 
 def worker(job_id: str, payload: dict[str, Any]) -> None:
     try:
+        mutate_job(job_id, status="running", stage="Preparing worker", progress=8)
+        log_job(job_id, "Preparing transcription worker.")
         transcribe_job(job_id, **payload)
+    except SystemExit as exc:
+        message = str(exc) or "Worker stopped during startup."
+        mutate_job(
+            job_id,
+            status="error",
+            stage="Failed",
+            progress=100,
+            error=message,
+            finished_at=time.time(),
+        )
+        log_job(job_id, f"Error: {message}")
     except Exception as exc:
         mutate_job(
             job_id,

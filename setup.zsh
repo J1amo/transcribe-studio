@@ -11,6 +11,11 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ -d .venv && ! -x .venv/bin/python ]]; then
+  echo "Existing .venv is broken; recreating it."
+  rm -rf .venv
+fi
+
 python3 -m venv .venv
 ".venv/bin/python" -m pip install --upgrade pip
 ".venv/bin/python" -m pip install -r requirements.txt
@@ -34,8 +39,10 @@ chmod +x \
   "Set Groq Key.command" \
   "Start Transcribe Studio.command" \
   install_auto_update.zsh \
+  install_autostart.zsh \
   set_groq_key.zsh \
   transcribe-video \
+  uninstall_autostart.zsh \
   update_transcribe_stack.zsh
 
 mkdir -p "${HOME}/.local/bin"

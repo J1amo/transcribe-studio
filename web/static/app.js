@@ -2,6 +2,7 @@ const form = document.querySelector("#jobForm");
 const urlInput = document.querySelector("#urlInput");
 const fileInput = document.querySelector("#fileInput");
 const fileName = document.querySelector("#fileName");
+const selectedFiles = document.querySelector("#selectedFiles");
 const dropzone = document.querySelector("#dropzone");
 const submitButton = document.querySelector("#submitButton");
 const systemState = document.querySelector("#systemState");
@@ -12,9 +13,67 @@ const transcriptOutput = document.querySelector("#transcriptOutput");
 const logOutput = document.querySelector("#logOutput");
 const copyButton = document.querySelector("#copyButton");
 const downloadLink = document.querySelector("#downloadLink");
+const downloadAllLink = document.querySelector("#downloadAllLink");
+const jobList = document.querySelector("#jobList");
 
-let activeJobId = null;
+const terminalStatuses = new Set(["complete", "error"]);
+const copyButtonDefaultHTML = copyButton.innerHTML;
+const selectedDownloadDefaultHTML = downloadLink.innerHTML;
+const downloadAllDefaultHTML = downloadAllLink.innerHTML;
+
+let activeJobIds = [];
+let jobsById = new Map();
+let selectedJobId = null;
+let batchDownloadUrl = null;
 let pollTimer = null;
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => (
+    {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    }[char]
+  ));
+}
+
+function statusText(job) {
+  if (job.status === "complete") {
+    return "Complete";
+  }
+  if (job.status === "error") {
+    return "Failed";
+  }
+  return `${Math.max(0, Math.min(100, Number(job.progress) || 0))}%`;
+}
+
+function renderHeaderStatus(selectedJob) {
+  if (activeJobIds.length <= 1) {
+    setProgress(selectedJob?.progress || 0, selectedJob?.stage || "Ready");
+    return;
+  }
+
+  const batchJobs = activeJobIds.map((jobId) => jobsById.get(jobId)).filter(Boolean);
+  const total = batchJobs.length;
+  const completed = batchJobs.filter((job) => job.status === "complete").length;
+  const failed = batchJobs.filter((job) => job.status === "error").length;
+  const terminal = completed + failed;
+  const overallProgress = total
+    ? Math.round(batchJobs.reduce((sum, job) => sum + (Number(job.progress) || 0), 0) / total)
+    : 0;
+
+  if (terminal === total) {
+    const label = failed
+      ? `Batch complete · ${completed}/${total} ready · ${failed} failed`
+      : `Batch complete · ${completed}/${total} ready`;
+    setProgress(100, label);
+    return;
+  }
+
+  setProgress(overallProgress, `Batch running · ${completed}/${total} ready`);
+}
 
 function setProgress(percent, stage) {
   const normalized = Math.max(0, Math.min(100, Number(percent) || 0));
@@ -30,24 +89,102 @@ function setBusy(isBusy) {
     : `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>Start Transcription`;
 }
 
-function setResult(job) {
-  setProgress(job.progress, job.stage);
-  logOutput.textContent = job.logs?.length ? job.logs.join("\n") : "No log yet.";
-
-  if (job.transcript) {
-    transcriptOutput.value = job.transcript;
-    copyButton.disabled = false;
+function renderJobList() {
+  if (!activeJobIds.length) {
+    jobList.hidden = true;
+    jobList.innerHTML = "";
+    return;
   }
 
-  if (job.downloadUrl) {
+  jobList.hidden = false;
+  jobList.innerHTML = activeJobIds.map((jobId) => {
+    const job = jobsById.get(jobId);
+    if (!job) {
+      return "";
+    }
+
+    const selectedClass = job.id === selectedJobId ? " selected" : "";
+    const statusClass = ` ${job.status || "queued"}`;
+    return `
+      <button class="job-item${selectedClass}${statusClass}" type="button" data-job-id="${job.id}">
+        <span class="job-name">${escapeHtml(job.sourceName || job.downloadName || job.id)}</span>
+        <span class="job-meta">${escapeHtml(statusText(job))}</span>
+      </button>
+    `;
+  }).join("");
+
+  jobList.querySelectorAll("[data-job-id]").forEach((button) => {
+    button.addEventListener("click", () => {
+      selectedJobId = button.dataset.jobId;
+      renderJobList();
+      renderSelectedJob();
+    });
+  });
+}
+
+function renderDownloadLinks(job) {
+  if (job?.downloadUrl) {
     downloadLink.href = job.downloadUrl;
+    downloadLink.download = job.downloadName || "";
     downloadLink.classList.remove("disabled");
     downloadLink.setAttribute("aria-disabled", "false");
+    downloadLink.innerHTML = selectedDownloadDefaultHTML;
+  } else {
+    downloadLink.href = "#";
+    downloadLink.removeAttribute("download");
+    downloadLink.classList.add("disabled");
+    downloadLink.setAttribute("aria-disabled", "true");
+    downloadLink.innerHTML = selectedDownloadDefaultHTML;
   }
 
-  if (job.error) {
-    transcriptOutput.value = job.error;
+  const hasBatch = activeJobIds.length > 1 && batchDownloadUrl;
+  const allDone = activeJobIds.length > 0
+    && activeJobIds.every((jobId) => terminalStatuses.has(jobsById.get(jobId)?.status));
+  const hasCompleted = activeJobIds.some((jobId) => jobsById.get(jobId)?.status === "complete");
+
+  downloadAllLink.hidden = !hasBatch;
+  if (hasBatch && hasCompleted) {
+    downloadAllLink.href = allDone ? batchDownloadUrl : `${batchDownloadUrl}?partial=1`;
+    downloadAllLink.classList.remove("disabled");
+    downloadAllLink.setAttribute("aria-disabled", "false");
+    downloadAllLink.innerHTML = allDone
+      ? downloadAllDefaultHTML
+      : downloadAllDefaultHTML.replace("Download all", "Download completed");
+  } else {
+    downloadAllLink.href = "#";
+    downloadAllLink.classList.add("disabled");
+    downloadAllLink.setAttribute("aria-disabled", "true");
+    downloadAllLink.innerHTML = downloadAllDefaultHTML.replace("Download all", "Waiting for files");
   }
+}
+
+function renderSelectedJob() {
+  const selectedJob = jobsById.get(selectedJobId);
+  if (!selectedJob) {
+    setProgress(0, "Ready");
+    transcriptOutput.value = "";
+    logOutput.textContent = "No job running.";
+    copyButton.disabled = true;
+    renderDownloadLinks(null);
+    return;
+  }
+
+  renderHeaderStatus(selectedJob);
+  logOutput.textContent = selectedJob.logs?.length ? selectedJob.logs.join("\n") : "No log yet.";
+  transcriptOutput.value = selectedJob.transcript || selectedJob.error || "";
+  copyButton.disabled = !selectedJob.transcript;
+  renderDownloadLinks(selectedJob);
+}
+
+function setJobs(jobs) {
+  jobs.forEach((job) => {
+    jobsById.set(job.id, job);
+  });
+  if (!selectedJobId && jobs.length) {
+    selectedJobId = jobs[0].id;
+  }
+  renderJobList();
+  renderSelectedJob();
 }
 
 async function refreshHealth() {
@@ -55,7 +192,11 @@ async function refreshHealth() {
     const response = await fetch("/api/health");
     const data = await response.json();
     if (data.groqKey && data.ffmpeg && data.ffprobe) {
-      systemState.textContent = data.cookiesBrowser ? `Ready · cookies: ${data.cookiesBrowser}` : "Ready";
+      const parallel = data.groqLimits?.maxConcurrentRequests;
+      const readyText = parallel ? `Ready · Groq ${parallel} parallel` : "Ready";
+      systemState.textContent = data.cookiesBrowser
+        ? `${readyText} · cookies: ${data.cookiesBrowser}`
+        : readyText;
       systemState.className = "system-state ok";
     } else {
       systemState.textContent = data.groqKey ? "Missing ffmpeg" : "Missing Groq key";
@@ -74,48 +215,62 @@ function clearPolling() {
   }
 }
 
-async function pollJob(jobId) {
-  const response = await fetch(`/api/jobs/${jobId}`);
-  const job = await response.json();
-  if (!response.ok) {
-    throw new Error(job.error || "Job not found.");
-  }
+async function pollJobs() {
+  const jobs = await Promise.all(activeJobIds.map(async (jobId) => {
+    const response = await fetch(`/api/jobs/${jobId}`);
+    const job = await response.json();
+    if (!response.ok) {
+      throw new Error(job.error || "Job not found.");
+    }
+    return job;
+  }));
 
-  setResult(job);
-  if (job.status === "complete" || job.status === "error") {
+  setJobs(jobs);
+  if (jobs.every((job) => terminalStatuses.has(job.status))) {
     clearPolling();
     setBusy(false);
   }
 }
 
-function startPolling(jobId) {
+function startPolling() {
   clearPolling();
   pollTimer = window.setInterval(() => {
-    pollJob(jobId).catch((error) => {
+    pollJobs().catch((error) => {
       clearPolling();
       setBusy(false);
       stageTitle.textContent = "Failed";
       transcriptOutput.value = error.message;
+      logOutput.textContent = error.message;
     });
   }, 1200);
 }
 
 function resetOutput() {
+  activeJobIds = [];
+  jobsById = new Map();
+  selectedJobId = null;
+  batchDownloadUrl = null;
   transcriptOutput.value = "";
   logOutput.textContent = "Queued.";
   copyButton.disabled = true;
-  downloadLink.href = "#";
-  downloadLink.classList.add("disabled");
-  downloadLink.setAttribute("aria-disabled", "true");
+  renderJobList();
+  renderDownloadLinks(null);
   setProgress(5, "Queued");
 }
 
 function updateFileName() {
-  const file = fileInput.files?.[0];
-  fileName.textContent = file ? file.name : "Click to choose a file";
-  if (file) {
-    urlInput.value = "";
+  const files = Array.from(fileInput.files || []);
+  if (!files.length) {
+    fileName.textContent = "Click to choose files";
+    selectedFiles.hidden = true;
+    selectedFiles.textContent = "";
+    return;
   }
+
+  urlInput.value = "";
+  fileName.textContent = files.length === 1 ? files[0].name : `${files.length} files selected`;
+  selectedFiles.hidden = false;
+  selectedFiles.textContent = files.map((file) => file.name).join("\n");
 }
 
 fileInput.addEventListener("change", updateFileName);
@@ -142,13 +297,13 @@ urlInput.addEventListener("input", () => {
 });
 
 dropzone.addEventListener("drop", (event) => {
-  const files = event.dataTransfer?.files;
-  if (!files?.length) {
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (!files.length) {
     return;
   }
 
   const transfer = new DataTransfer();
-  transfer.items.add(files[0]);
+  files.forEach((file) => transfer.items.add(file));
   fileInput.files = transfer.files;
   updateFileName();
 });
@@ -157,17 +312,22 @@ copyButton.addEventListener("click", async () => {
   await navigator.clipboard.writeText(transcriptOutput.value);
   copyButton.textContent = "Copied";
   window.setTimeout(() => {
-    copyButton.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy`;
+    copyButton.innerHTML = copyButtonDefaultHTML;
   }, 1200);
 });
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const url = urlInput.value.trim();
-  const file = fileInput.files?.[0];
+  const files = Array.from(fileInput.files || []);
 
-  if (!url && !file) {
+  if (!url && !files.length) {
     stageTitle.textContent = "Add a URL or file";
+    return;
+  }
+
+  if (url && files.length) {
+    stageTitle.textContent = "Use URL or files";
     return;
   }
 
@@ -182,14 +342,16 @@ form.addEventListener("submit", async (event) => {
       method: "POST",
       body: data,
     });
-    const job = await response.json();
+    const payload = await response.json();
     if (!response.ok) {
-      throw new Error(job.error || "Could not start transcription.");
+      throw new Error(payload.error || "Could not start transcription.");
     }
 
-    activeJobId = job.id;
-    setResult(job);
-    startPolling(activeJobId);
+    const jobs = Array.isArray(payload.jobs) ? payload.jobs : [payload];
+    activeJobIds = jobs.map((job) => job.id);
+    batchDownloadUrl = payload.batchDownloadUrl || null;
+    setJobs(jobs);
+    startPolling();
   } catch (error) {
     setBusy(false);
     stageTitle.textContent = "Failed";
@@ -199,4 +361,6 @@ form.addEventListener("submit", async (event) => {
 });
 
 refreshHealth();
+renderJobList();
+renderDownloadLinks(null);
 setProgress(0, "Ready");

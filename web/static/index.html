@@ -40,14 +40,15 @@
               <div class="separator"><span>or</span></div>
 
               <div class="dropzone" id="dropzone">
-                <input id="fileInput" name="file" type="file" accept="video/*,audio/*" />
+                <input id="fileInput" name="file" type="file" accept="video/*,audio/*" multiple />
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 15V3" />
                   <path d="m7 8 5-5 5 5" />
                   <path d="M20 15v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" />
                 </svg>
-                <strong>Drop a local video or audio file</strong>
-                <span id="fileName">Click to choose a file</span>
+                <strong>Drop local video or audio files</strong>
+                <span id="fileName">Click to choose files</span>
+                <pre id="selectedFiles" class="selected-files" hidden></pre>
               </div>
 
               <p class="source-note">
@@ -103,6 +104,8 @@
               <div id="progressBar"></div>
             </div>
 
+            <div class="job-list" id="jobList" hidden></div>
+
             <div class="actions-row">
               <button type="button" id="copyButton" disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -111,6 +114,14 @@
                 </svg>
                 Copy
               </button>
+              <a class="download-link disabled" id="downloadAllLink" href="#" aria-disabled="true" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <path d="M7 10l5 5 5-5" />
+                  <path d="M12 15V3" />
+                </svg>
+                Download all
+              </a>
               <a class="download-link disabled" id="downloadLink" href="#" aria-disabled="true">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 3v12" />

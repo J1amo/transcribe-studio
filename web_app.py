@@ -349,8 +349,16 @@ def transcribe_job(
                     raise FileNotFoundError(f"Uploaded file is missing: {source}")
                 log_job(job_id, "Using uploaded local file.")
             else:
-                mutate_job(job_id, stage="Downloading audio", progress=20)
-                log_job(job_id, "Downloading best available audio with yt-dlp.")
+                if transcribe.is_wechat_channels_url(input_value):
+                    mutate_job(job_id, stage="Downloading WeChat Channels video", progress=20)
+                    log_job(
+                        job_id,
+                        "Submitting WeChat Channels URL to wx_channels_download local API "
+                        f"({transcribe.resolve_wechat_channels_api_base()}).",
+                    )
+                else:
+                    mutate_job(job_id, stage="Downloading audio", progress=20)
+                    log_job(job_id, "Downloading best available audio with yt-dlp.")
                 source = transcribe.get_source_media(
                     yt_dlp,
                     input_value,
@@ -358,6 +366,8 @@ def transcribe_job(
                     cookies=None,
                     cookies_from_browser=os.getenv(transcribe.DEFAULT_COOKIES_BROWSER_ENV),
                 )
+                if transcribe.is_wechat_channels_url(input_value):
+                    log_job(job_id, f"WeChat Channels media downloaded: {source.name}.")
 
             mutate_job(job_id, stage="Compressing audio", progress=40)
             log_job(job_id, "Compressing to 16 kHz mono MP3.")
@@ -449,6 +459,13 @@ def index() -> Any:
 
 @app.get("/api/health")
 def health() -> Any:
+    wechat_channels_api_base = ""
+    wechat_channels_api_error = ""
+    try:
+        wechat_channels_api_base = transcribe.resolve_wechat_channels_api_base()
+    except RuntimeError as exc:
+        wechat_channels_api_error = str(exc)
+
     return jsonify(
         {
             "ok": True,
@@ -456,6 +473,8 @@ def health() -> Any:
             "ffmpeg": shutil.which("ffmpeg"),
             "ffprobe": shutil.which("ffprobe"),
             "cookiesBrowser": os.getenv(transcribe.DEFAULT_COOKIES_BROWSER_ENV) or "",
+            "wechatChannelsApiBase": wechat_channels_api_base,
+            "wechatChannelsApiError": wechat_channels_api_error,
             "defaultModel": transcribe.DEFAULT_MODEL,
             "models": transcribe.SUPPORTED_TRANSCRIPTION_MODELS,
             "groqLimits": {

@@ -22,6 +22,13 @@ network without adding authentication and request limits.
 `yt-dlp` can read browser cookies when `YTDLP_COOKIES_FROM_BROWSER` is set.
 Only enable this on a machine you trust.
 
+## WeChat Channels Downloader
+
+WeChat Channels link automation depends on the external `wx_channels_download`
+local API. That tool may install a local root certificate and route WeChat
+traffic through a local proxy. Start it only when you need WeChat Channels
+downloads, keep its API bound to localhost, and quit it when finished.
+
 ## Reporting
 
 If you find a vulnerability, open a private security advisory if the repository

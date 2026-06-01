@@ -2,18 +2,27 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote, urlparse
+from urllib.request import Request, urlopen
 
 
 DEFAULT_MODEL = "whisper-large-v3-turbo"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_COOKIES_BROWSER_ENV = "YTDLP_COOKIES_FROM_BROWSER"
+DEFAULT_WECHAT_CHANNELS_API_BASE = "http://127.0.0.1:2022"
+WECHAT_CHANNELS_API_BASE_ENV = "WECHAT_CHANNELS_API_BASE"
+WECHAT_CHANNELS_TIMEOUT_ENV = "WECHAT_CHANNELS_TIMEOUT_SECONDS"
+WECHAT_CHANNELS_POLL_INTERVAL_ENV = "WECHAT_CHANNELS_POLL_INTERVAL_SECONDS"
+WECHAT_CHANNELS_POSTPROCESS_DELAY_ENV = "WECHAT_CHANNELS_POSTPROCESS_DELAY_SECONDS"
 SUPPORTED_TRANSCRIPTION_MODELS = {
     "whisper-large-v3-turbo": "Fast, lower cost, multilingual transcription",
     "whisper-large-v3": "Higher accuracy, multilingual transcription and translation",
@@ -30,6 +39,26 @@ YTDLP_FORMAT_SELECTOR = (
 def is_remote_url(value: str) -> bool:
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"}
+
+
+def is_wechat_channels_url(value: str) -> bool:
+    parsed = urlparse(value)
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if hostname == "weixin.qq.com" and parsed.path.startswith("/sph/"):
+        return True
+    return hostname == "channels.weixin.qq.com"
+
+
+def resolve_wechat_channels_api_base(api_base: str | None = None) -> str:
+    value = api_base or os.getenv(WECHAT_CHANNELS_API_BASE_ENV) or DEFAULT_WECHAT_CHANNELS_API_BASE
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeError(
+            f"{WECHAT_CHANNELS_API_BASE_ENV} must be an http(s) URL, got: {value}"
+        )
+    return value.rstrip("/")
 
 
 def resolve_local_input(value: str) -> Path:
@@ -69,6 +98,16 @@ def require_imports() -> tuple[object, object]:
     return OpenAI, yt_dlp
 
 
+def _env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got: {value}") from None
+
+
 def check_environment() -> int:
     print("Python:", sys.version.split()[0])
     print("ffmpeg:", shutil.which("ffmpeg") or "NOT FOUND")
@@ -77,6 +116,10 @@ def check_environment() -> int:
     print(
         f"{DEFAULT_COOKIES_BROWSER_ENV}:",
         os.getenv(DEFAULT_COOKIES_BROWSER_ENV) or "not set",
+    )
+    print(
+        f"{WECHAT_CHANNELS_API_BASE_ENV}:",
+        os.getenv(WECHAT_CHANNELS_API_BASE_ENV) or f"{DEFAULT_WECHAT_CHANNELS_API_BASE} (default)",
     )
 
     try:
@@ -93,6 +136,234 @@ def check_environment() -> int:
         return 1
 
     return 0
+
+
+def _wechat_channels_url(api_base: str, path: str) -> str:
+    if not path.startswith("/"):
+        path = "/" + path
+    return resolve_wechat_channels_api_base(api_base) + path
+
+
+def _wechat_channels_json(
+    method: str,
+    url: str,
+    *,
+    payload: dict[str, object] | None = None,
+    timeout: float = 15.0,
+) -> dict[str, object]:
+    body = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = Request(url, data=body, headers=headers, method=method)
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            text = response.read().decode("utf-8")
+    except HTTPError as exc:
+        text = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"wx_channels_download API returned HTTP {exc.code}: {text[:300]}") from exc
+    except URLError as exc:
+        raise RuntimeError(
+            "Cannot reach wx_channels_download API. Start wx_video_download first, "
+            f"or set {WECHAT_CHANNELS_API_BASE_ENV}. Detail: {exc.reason}"
+        ) from exc
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"wx_channels_download API returned non-JSON response: {text[:300]}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("wx_channels_download API returned an unexpected response shape.")
+    return data
+
+
+def _unwrap_wechat_channels_result(response: dict[str, object]) -> object:
+    code = response.get("code")
+    if code in (0, "0", None):
+        return response.get("data", response)
+    message = response.get("msg") or response.get("message") or response
+    raise RuntimeError(f"wx_channels_download API error: {message}")
+
+
+def _safe_media_filename(value: object, default: str = "wechat_channels_source.mp4") -> str:
+    raw = str(value or "").strip()
+    name = Path(raw).name if raw else default
+    clean = "".join(ch if ch.isalnum() or ch in " ._-" else "_" for ch in name).strip(" .")
+    if not clean:
+        clean = default
+    if "." not in Path(clean).name:
+        clean += ".mp4"
+    return clean
+
+
+def _create_wechat_channels_task(api_base: str, source_url: str) -> str:
+    response = _wechat_channels_json(
+        "POST",
+        _wechat_channels_url(api_base, "/api/task/create_channels"),
+        payload={"url": source_url, "mp3": False, "cover": False},
+    )
+    data = _unwrap_wechat_channels_result(response)
+    if isinstance(data, dict):
+        task_id = data.get("id")
+        if task_id:
+            return str(task_id)
+    raise RuntimeError("wx_channels_download did not return a task id.")
+
+
+def _create_wechat_sph_direct_task(api_base: str, source_url: str) -> str:
+    response = _wechat_channels_json(
+        "GET",
+        _wechat_channels_url(api_base, f"/api/channels/parse_sph?url={quote(source_url, safe='')}"),
+        timeout=30.0,
+    )
+    data = _unwrap_wechat_channels_result(response)
+    if not isinstance(data, dict):
+        raise RuntimeError("wx_channels_download SPH parser returned an unexpected response.")
+
+    feed_payload = data.get("data")
+    if not isinstance(feed_payload, dict):
+        raise RuntimeError("wx_channels_download SPH parser did not return feed data.")
+    feed_info = feed_payload.get("feedInfo")
+    if not isinstance(feed_info, dict):
+        raise RuntimeError("wx_channels_download SPH parser did not return feedInfo.")
+
+    media_url = feed_info.get("originVideoUrl") or feed_info.get("videoUrl")
+    if not isinstance(media_url, str) or not media_url:
+        raise RuntimeError("wx_channels_download SPH parser did not return a downloadable video URL.")
+
+    filename = _safe_media_filename(
+        f"{feed_info.get('description') or 'wechat_channels'}_{int(time.time())}.mp4"
+    )
+    create_response = _wechat_channels_json(
+        "POST",
+        _wechat_channels_url(api_base, "/api/task/create2"),
+        payload={"url": media_url, "filename": filename, "dir": "", "extra": {"source": "transcribe-studio"}},
+    )
+    create_data = _unwrap_wechat_channels_result(create_response)
+    if isinstance(create_data, dict):
+        task_id = create_data.get("id")
+        if task_id:
+            return str(task_id)
+    raise RuntimeError("wx_channels_download did not return a direct download task id.")
+
+
+def _fetch_wechat_channels_task(api_base: str, task_id: str) -> dict[str, object] | None:
+    response = _wechat_channels_json(
+        "GET",
+        _wechat_channels_url(api_base, "/api/task/list?status=all&page=1&page_size=200"),
+        timeout=10.0,
+    )
+    data = _unwrap_wechat_channels_result(response)
+    if not isinstance(data, dict):
+        return None
+    tasks = data.get("list")
+    if not isinstance(tasks, list):
+        return None
+    for task in tasks:
+        if isinstance(task, dict) and str(task.get("id")) == task_id:
+            return task
+    return None
+
+
+def _wait_for_wechat_channels_task(
+    api_base: str,
+    task_id: str,
+    *,
+    timeout_seconds: float,
+    poll_interval_seconds: float,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout_seconds
+    last_status = "unknown"
+    while time.monotonic() < deadline:
+        task = _fetch_wechat_channels_task(api_base, task_id)
+        if task is not None:
+            last_status = str(task.get("status") or "unknown")
+            if last_status == "done":
+                return task
+            if last_status == "error":
+                raise RuntimeError(f"wx_channels_download task failed: {task}")
+        time.sleep(poll_interval_seconds)
+    raise TimeoutError(
+        f"Timed out waiting for wx_channels_download task {task_id}; last status: {last_status}"
+    )
+
+
+def _download_wechat_channels_task_file(api_base: str, task: dict[str, object], work_dir: Path) -> Path:
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        raise RuntimeError("wx_channels_download task is missing an id.")
+    filename = _safe_media_filename(task.get("name"), default="wechat_channels_source.mp4")
+    target = work_dir / filename
+    tmp_target = target.with_suffix(target.suffix + ".part")
+    request = Request(_wechat_channels_url(api_base, f"/file?id={quote(task_id, safe='')}"))
+    try:
+        with urlopen(request, timeout=120.0) as response, tmp_target.open("wb") as output:
+            shutil.copyfileobj(response, output)
+    except HTTPError as exc:
+        text = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"wx_channels_download could not stream task file: {text[:300]}") from exc
+    except URLError as exc:
+        raise RuntimeError(f"wx_channels_download file stream failed: {exc.reason}") from exc
+
+    if not tmp_target.exists() or tmp_target.stat().st_size == 0:
+        raise RuntimeError("wx_channels_download returned an empty media file.")
+    tmp_target.replace(target)
+    return target
+
+
+def download_wechat_channels_media(
+    source_url: str,
+    work_dir: Path,
+    *,
+    api_base: str | None = None,
+    timeout_seconds: float | None = None,
+    poll_interval_seconds: float | None = None,
+    postprocess_delay_seconds: float | None = None,
+) -> Path:
+    if not is_wechat_channels_url(source_url):
+        raise RuntimeError(f"Not a WeChat Channels URL: {source_url}")
+
+    resolved_api_base = resolve_wechat_channels_api_base(api_base)
+    timeout_seconds = timeout_seconds or _env_float(WECHAT_CHANNELS_TIMEOUT_ENV, 900.0)
+    poll_interval_seconds = poll_interval_seconds or _env_float(WECHAT_CHANNELS_POLL_INTERVAL_ENV, 2.0)
+    postprocess_delay_seconds = (
+        postprocess_delay_seconds
+        if postprocess_delay_seconds is not None
+        else _env_float(WECHAT_CHANNELS_POSTPROCESS_DELAY_ENV, 2.0)
+    )
+
+    print(f">> Stage 1/4: submitting WeChat Channels URL to {resolved_api_base}...")
+    try:
+        task_id = _create_wechat_channels_task(resolved_api_base, source_url)
+    except RuntimeError as exc:
+        parsed = urlparse(source_url)
+        if parsed.hostname == "weixin.qq.com" and parsed.path.startswith("/sph/"):
+            print(">> Direct channel task failed; trying SPH parser fallback...")
+            try:
+                task_id = _create_wechat_sph_direct_task(resolved_api_base, source_url)
+            except RuntimeError as fallback_exc:
+                raise RuntimeError(
+                    "Could not create a WeChat Channels download task. "
+                    "Make sure wx_video_download is running and configured, then retry. "
+                    f"Primary error: {exc}; fallback error: {fallback_exc}"
+                ) from fallback_exc
+        else:
+            raise
+
+    print(f">> Waiting for wx_channels_download task {task_id}...")
+    task = _wait_for_wechat_channels_task(
+        resolved_api_base,
+        task_id,
+        timeout_seconds=timeout_seconds,
+        poll_interval_seconds=max(0.2, poll_interval_seconds),
+    )
+    if postprocess_delay_seconds > 0:
+        time.sleep(postprocess_delay_seconds)
+    source = _download_wechat_channels_task_file(resolved_api_base, task, work_dir)
+    print(f">> WeChat Channels media ready: {source}")
+    return source
 
 
 def download_audio(
@@ -163,6 +434,8 @@ def get_source_media(
     cookies_from_browser: str | None,
 ) -> Path:
     if is_remote_url(input_value):
+        if is_wechat_channels_url(input_value):
+            return download_wechat_channels_media(input_value, work_dir)
         return download_audio(
             yt_dlp,
             input_value,

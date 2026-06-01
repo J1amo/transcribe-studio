@@ -13,6 +13,8 @@ OpenAI-compatible Whisper API for fast cloud transcription.
 - Paste supported video links such as YouTube, X/Twitter, Bilibili, TikTok,
   Instagram, Vimeo, Dailymotion, Twitch, Reddit, and many others supported by
   `yt-dlp`.
+- Paste WeChat Channels share links when the local `wx_channels_download` API is
+  running.
 - Drag local video or audio files into the web app.
 - Choose Groq transcription model:
   - `whisper-large-v3-turbo`: faster and lower cost.
@@ -38,6 +40,7 @@ Some websites may fail when their anti-bot or media delivery changes. Keeping
 - `ffmpeg` and `ffprobe`
 - Groq API key
 - Optional: Chrome login session for sites that require cookies
+- Optional: `ltaoo/wx_channels_download` for WeChat Channels link automation
 
 On macOS, install ffmpeg with:
 
@@ -144,11 +147,28 @@ Browser cookies are sensitive. Only enable this on a machine you trust.
 ## WeChat Channels
 
 WeChat Channels is not directly supported by the current `yt-dlp` extractor set.
-Use the local-file workflow instead:
+For one-link transcription, run `ltaoo/wx_channels_download` as the local
+WeChat Channels downloader first. Transcribe Studio then submits the pasted
+WeChat Channels URL to that local API, waits for the downloaded video, and sends
+the resulting media through the normal transcription pipeline.
 
-1. Open the video in WeChat on your Mac.
-2. Save the video if WeChat offers that option, or use macOS screen recording.
-3. Drag the saved `.mp4` or `.mov` file into the web app.
+Default local API:
+
+```bash
+export WECHAT_CHANNELS_API_BASE="http://127.0.0.1:2022"
+```
+
+Workflow:
+
+1. Start `wx_video_download` and complete its first-run certificate/proxy setup.
+2. Keep it running while Transcribe Studio processes WeChat Channels links.
+3. Paste a `https://weixin.qq.com/sph/...` or `channels.weixin.qq.com` link into
+   Transcribe Studio.
+
+If the local downloader is not running or cannot resolve the link, Transcribe
+Studio will fail the job with a setup error instead of silently falling back.
+You can still use the local-file workflow by saving or screen-recording the
+video and dropping the `.mp4` or `.mov` file into the app.
 
 ## Auto Update
 

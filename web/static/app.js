@@ -54,7 +54,10 @@ async function refreshHealth() {
   try {
     const response = await fetch("/api/health");
     const data = await response.json();
-    if (data.groqKey && data.ffmpeg && data.ffprobe) {
+    if (data.wechatChannelsApiError) {
+      systemState.textContent = "Bad WeChat API config";
+      systemState.className = "system-state error";
+    } else if (data.groqKey && data.ffmpeg && data.ffprobe) {
       systemState.textContent = data.cookiesBrowser ? `Ready · cookies: ${data.cookiesBrowser}` : "Ready";
       systemState.className = "system-state ok";
     } else {

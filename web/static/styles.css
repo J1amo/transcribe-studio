@@ -227,6 +227,17 @@ select {
   overflow-wrap: anywhere;
 }
 
+.selected-files {
+  width: 100%;
+  max-height: 88px;
+  margin: 4px 0 0;
+  overflow: auto;
+  color: #38423d;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
 .dropzone svg {
   width: 34px;
   height: 34px;
@@ -338,8 +349,60 @@ h2 {
   transition: width 180ms ease;
 }
 
+.job-list {
+  display: grid;
+  gap: 8px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 2px;
+}
+
+.job-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: #fbfcfb;
+  text-align: left;
+  cursor: pointer;
+}
+
+.job-item:hover,
+.job-item.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(22, 116, 95, 0.1);
+}
+
+.job-item.complete .job-meta {
+  color: var(--accent-dark);
+}
+
+.job-item.error .job-meta {
+  color: var(--danger);
+}
+
+.job-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
 .actions-row {
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .actions-row button,

@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import os
+import io
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -22,16 +26,99 @@ APP_ROOT = Path(__file__).resolve().parent
 STATIC_DIR = APP_ROOT / "web" / "static"
 RUNS_DIR = APP_ROOT / ".web-runs"
 DEFAULT_PORT = 8787
+GROQ_FREE_PLAN_REQUESTS_PER_MINUTE = 20
+GROQ_FREE_PLAN_AUDIO_SECONDS_PER_HOUR = 7200
 
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024 * 1024
 
 
+def read_positive_int_env(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def read_positive_float_env(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        parsed = float(value)
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+GROQ_REQUESTS_PER_MINUTE = read_positive_int_env(
+    "TRANSCRIBE_GROQ_REQUESTS_PER_MINUTE",
+    GROQ_FREE_PLAN_REQUESTS_PER_MINUTE,
+)
+GROQ_AUDIO_SECONDS_PER_HOUR = read_positive_int_env(
+    "TRANSCRIBE_GROQ_AUDIO_SECONDS_PER_HOUR",
+    GROQ_FREE_PLAN_AUDIO_SECONDS_PER_HOUR,
+)
+GROQ_MAX_CONCURRENT_REQUESTS = min(
+    read_positive_int_env("TRANSCRIBE_GROQ_CONCURRENCY", GROQ_REQUESTS_PER_MINUTE),
+    GROQ_REQUESTS_PER_MINUTE,
+)
+MAX_PARALLEL_FILES = read_positive_int_env(
+    "TRANSCRIBE_MAX_PARALLEL_FILES",
+    GROQ_MAX_CONCURRENT_REQUESTS,
+)
+GROQ_REQUEST_TIMEOUT_SECONDS = read_positive_float_env("TRANSCRIBE_GROQ_TIMEOUT_SECONDS", 180.0)
+GROQ_MAX_RETRIES = read_positive_int_env("TRANSCRIBE_GROQ_MAX_RETRIES", 2)
+GROQ_RETRY_BACKOFF_SECONDS = read_positive_float_env("TRANSCRIBE_GROQ_RETRY_BACKOFF_SECONDS", 3.0)
+
+
+class RollingRateLimiter:
+    def __init__(self, limit: int, window_seconds: int) -> None:
+        self.limit = max(1, limit)
+        self.window_seconds = window_seconds
+        self.events: deque[tuple[float, float]] = deque()
+        self.lock = threading.Lock()
+
+    def reserve(self, amount: float = 1.0) -> float:
+        reservation = min(max(amount, 0.0), float(self.limit))
+        if reservation <= 0:
+            return 0.0
+
+        started_at = time.monotonic()
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                cutoff = now - self.window_seconds
+                while self.events and self.events[0][0] <= cutoff:
+                    self.events.popleft()
+
+                used = sum(event_amount for _, event_amount in self.events)
+                if used + reservation <= self.limit:
+                    self.events.append((now, reservation))
+                    return time.monotonic() - started_at
+
+                oldest_at = self.events[0][0] if self.events else now
+                wait_seconds = max(0.25, oldest_at + self.window_seconds - now)
+
+            time.sleep(min(wait_seconds, 5.0))
+
+
+groq_request_gate = threading.BoundedSemaphore(GROQ_MAX_CONCURRENT_REQUESTS)
+groq_request_limiter = RollingRateLimiter(GROQ_REQUESTS_PER_MINUTE, 60)
+groq_audio_limiter = RollingRateLimiter(GROQ_AUDIO_SECONDS_PER_HOUR, 60 * 60)
+job_executor = ThreadPoolExecutor(max_workers=MAX_PARALLEL_FILES, thread_name_prefix="transcribe-job")
+
+
 @dataclass
 class Job:
     id: str
     source_name: str
+    download_name: str
     created_at: float = field(default_factory=time.time)
     status: str = "queued"
     stage: str = "Queued"
@@ -44,6 +131,7 @@ class Job:
 
 
 jobs: dict[str, Job] = {}
+batches: dict[str, list[str]] = {}
 jobs_lock = threading.Lock()
 
 
@@ -58,9 +146,80 @@ def public_job(job: Job) -> dict[str, Any]:
         "logs": job.logs[-120:],
         "transcript": job.transcript,
         "downloadUrl": f"/api/jobs/{job.id}/download" if job.output_path else None,
+        "downloadName": job.download_name,
         "error": job.error,
         "finishedAt": job.finished_at,
     }
+
+
+def markdown_filename(source_name: str, fallback: str = "transcript") -> str:
+    raw_name = PurePath((source_name or fallback).replace("\\", "/")).name
+    stem = Path(raw_name).stem.strip() or fallback
+    cleaned = "".join("-" if char in '/\\:\0' else char for char in stem).strip(" .")
+    if not cleaned:
+        cleaned = fallback
+    return f"{cleaned[:160].rstrip(' .') or fallback}.md"
+
+
+def unique_archive_name(name: str, used_names: set[str]) -> str:
+    path = Path(name)
+    stem = path.stem or "transcript"
+    suffix = path.suffix or ".md"
+    candidate = f"{stem}{suffix}"
+    index = 2
+    while candidate in used_names:
+        candidate = f"{stem}-{index}{suffix}"
+        index += 1
+    used_names.add(candidate)
+    return candidate
+
+
+def recover_completed_job(job_id: str) -> Job | None:
+    job_dir = RUNS_DIR / job_id
+    if not job_dir.is_dir():
+        return None
+
+    outputs = sorted(job_dir.glob("*.md"), key=lambda item: item.stat().st_mtime, reverse=True)
+    if not outputs:
+        return None
+
+    output_path = outputs[0]
+    transcript = output_path.read_text(encoding="utf-8", errors="replace")
+    source_name = output_path.stem
+    job = Job(
+        id=job_id,
+        source_name=source_name,
+        download_name=output_path.name,
+        status="complete",
+        stage="Complete",
+        progress=100,
+        transcript=transcript,
+        output_path=str(output_path),
+        finished_at=output_path.stat().st_mtime,
+    )
+    job.logs.append("[recovered] Transcript was restored from local disk.")
+    with jobs_lock:
+        jobs[job_id] = job
+    return job
+
+
+def recover_completed_jobs() -> list[Job]:
+    recovered: list[Job] = []
+    if not RUNS_DIR.is_dir():
+        return recovered
+
+    for job_dir in sorted(RUNS_DIR.iterdir(), key=lambda item: item.stat().st_mtime):
+        if not job_dir.is_dir():
+            continue
+        with jobs_lock:
+            existing = jobs.get(job_dir.name)
+        if existing and existing.status == "complete" and existing.output_path:
+            recovered.append(existing)
+            continue
+        job = recover_completed_job(job_dir.name)
+        if job:
+            recovered.append(job)
+    return recovered
 
 
 def mutate_job(job_id: str, **updates: Any) -> None:
@@ -74,6 +233,49 @@ def log_job(job_id: str, message: str) -> None:
     timestamp = time.strftime("%H:%M:%S")
     with jobs_lock:
         jobs[job_id].logs.append(f"[{timestamp}] {message}")
+
+
+def transcribe_file_with_limits(
+    job_id: str,
+    client: object,
+    audio_path: Path,
+    *,
+    model: str,
+    language: str | None,
+) -> str:
+    duration_seconds = transcribe.audio_duration_seconds(audio_path)
+    last_error: Exception | None = None
+
+    for attempt in range(1, GROQ_MAX_RETRIES + 2):
+        waited_for_audio = groq_audio_limiter.reserve(duration_seconds)
+        if waited_for_audio >= 1:
+            log_job(job_id, f"Waited {waited_for_audio:.0f}s for Groq audio-hour limit.")
+
+        groq_request_gate.acquire()
+        try:
+            waited_for_request = groq_request_limiter.reserve()
+            if waited_for_request >= 1:
+                log_job(job_id, f"Waited {waited_for_request:.0f}s for Groq request-rate limit.")
+            return transcribe.transcribe_file(
+                client,
+                audio_path,
+                model=model,
+                language=language,
+                response_format="text",
+            )
+        except Exception as exc:
+            last_error = exc
+            if attempt > GROQ_MAX_RETRIES:
+                break
+            log_job(
+                job_id,
+                f"Groq request attempt {attempt} failed: {exc}. Retrying in {GROQ_RETRY_BACKOFF_SECONDS:.0f}s.",
+            )
+            time.sleep(GROQ_RETRY_BACKOFF_SECONDS * attempt)
+        finally:
+            groq_request_gate.release()
+
+    raise RuntimeError(f"Groq transcription failed after {GROQ_MAX_RETRIES + 1} attempts: {last_error}")
 
 
 def resolve_groq_api_key() -> str | None:
@@ -109,6 +311,7 @@ def transcribe_job(
     *,
     input_value: str,
     source_name: str,
+    output_name: str,
     is_uploaded_file: bool,
     model: str,
     language: str | None,
@@ -121,10 +324,15 @@ def transcribe_job(
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is not available. Run Set Groq Key.command first.")
 
-    client = OpenAI(api_key=api_key, base_url=transcribe.DEFAULT_GROQ_BASE_URL)
+    client = OpenAI(
+        api_key=api_key,
+        base_url=transcribe.DEFAULT_GROQ_BASE_URL,
+        timeout=GROQ_REQUEST_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
     job_dir = RUNS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    output_path = job_dir / "transcript.txt"
+    output_path = job_dir / output_name
     uploaded_path = Path(input_value) if is_uploaded_file else None
 
     try:
@@ -180,17 +388,17 @@ def transcribe_job(
                 mutate_job(job_id, stage=f"Transcribing part {index} of {len(files)}", progress=progress)
                 log_job(job_id, f"Sending part {index}/{len(files)} to Groq.")
                 transcripts.append(
-                    transcribe.transcribe_file(
+                    transcribe_file_with_limits(
+                        job_id,
                         client,
                         audio_path,
                         model=model,
                         language=language,
-                        response_format="text",
                     )
                 )
 
             final_text = "\n\n".join(part.strip() for part in transcripts if part.strip())
-            output_path.write_text(final_text, encoding="utf-8")
+            output_path.write_text(final_text.rstrip() + "\n", encoding="utf-8")
             mutate_job(
                 job_id,
                 status="complete",
@@ -250,6 +458,14 @@ def health() -> Any:
             "cookiesBrowser": os.getenv(transcribe.DEFAULT_COOKIES_BROWSER_ENV) or "",
             "defaultModel": transcribe.DEFAULT_MODEL,
             "models": transcribe.SUPPORTED_TRANSCRIPTION_MODELS,
+            "groqLimits": {
+                "requestsPerMinute": GROQ_REQUESTS_PER_MINUTE,
+                "audioSecondsPerHour": GROQ_AUDIO_SECONDS_PER_HOUR,
+                "maxConcurrentRequests": GROQ_MAX_CONCURRENT_REQUESTS,
+                "maxParallelFiles": MAX_PARALLEL_FILES,
+                "requestTimeoutSeconds": GROQ_REQUEST_TIMEOUT_SECONDS,
+                "maxRetries": GROQ_MAX_RETRIES,
+            },
         }
     )
 
@@ -259,66 +475,147 @@ def create_job() -> Any:
     ensure_environment()
 
     url = (request.form.get("url") or "").strip()
-    upload = request.files.get("file")
+    uploads = [upload for upload in request.files.getlist("file") if upload and upload.filename]
     model = (request.form.get("model") or transcribe.DEFAULT_MODEL).strip()
     language = (request.form.get("language") or "").strip() or None
     bitrate = (request.form.get("bitrate") or "24k").strip()
     chunk_minutes = float(request.form.get("chunkMinutes") or 20)
     max_upload_mb = float(request.form.get("maxUploadMb") or 24)
 
-    has_upload = bool(upload and upload.filename)
+    has_upload = bool(uploads)
     if not url and not has_upload:
-        return jsonify({"error": "Paste a URL or choose a local media file."}), 400
+        return jsonify({"error": "Paste a URL or choose one or more local media files."}), 400
     if url and has_upload:
-        return jsonify({"error": "Use either a URL or a local file, not both."}), 400
+        return jsonify({"error": "Use either a URL or local files, not both."}), 400
     if model not in transcribe.SUPPORTED_TRANSCRIPTION_MODELS:
         return jsonify({"error": f"Unsupported transcription model: {model}"}), 400
 
-    job_id = uuid.uuid4().hex
-    job_dir = RUNS_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    created_jobs: list[Job] = []
+
+    def enqueue_job(
+        *,
+        job_id: str | None = None,
+        source_name: str,
+        input_value: str,
+        is_uploaded_file: bool,
+    ) -> Job:
+        resolved_job_id = job_id or uuid.uuid4().hex
+        output_name = markdown_filename(source_name)
+        job = Job(id=resolved_job_id, source_name=source_name, download_name=output_name)
+        with jobs_lock:
+            jobs[resolved_job_id] = job
+
+        payload = {
+            "input_value": input_value,
+            "source_name": source_name,
+            "output_name": output_name,
+            "is_uploaded_file": is_uploaded_file,
+            "model": model,
+            "language": language,
+            "bitrate": bitrate,
+            "chunk_minutes": chunk_minutes,
+            "max_upload_mb": max_upload_mb,
+        }
+        job_executor.submit(worker, resolved_job_id, payload)
+        return job
 
     if has_upload:
-        assert upload is not None
-        safe_name = secure_filename(upload.filename or "upload")
-        if not safe_name:
-            safe_name = "upload"
-        upload_path = job_dir / safe_name
-        upload.save(upload_path)
-        source_name = upload.filename or safe_name
-        input_value = str(upload_path)
-        is_uploaded_file = True
+        for upload in uploads:
+            job_id = uuid.uuid4().hex
+            job_dir = RUNS_DIR / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = secure_filename(upload.filename or "upload")
+            if not safe_name:
+                safe_name = f"upload-{job_id[:8]}"
+            upload_path = job_dir / safe_name
+            upload.save(upload_path)
+            created_jobs.append(
+                enqueue_job(
+                    job_id=job_id,
+                    source_name=upload.filename or safe_name,
+                    input_value=str(upload_path),
+                    is_uploaded_file=True,
+                )
+            )
     else:
-        source_name = url
-        input_value = url
-        is_uploaded_file = False
+        created_jobs.append(enqueue_job(source_name=url, input_value=url, is_uploaded_file=False))
 
-    job = Job(id=job_id, source_name=source_name)
+    batch_id = uuid.uuid4().hex if len(created_jobs) > 1 else None
     with jobs_lock:
-        jobs[job_id] = job
+        public_jobs = [public_job(job) for job in created_jobs]
+        if batch_id:
+            batches[batch_id] = [job.id for job in created_jobs]
 
-    payload = {
-        "input_value": input_value,
-        "source_name": source_name,
-        "is_uploaded_file": is_uploaded_file,
-        "model": model,
-        "language": language,
-        "bitrate": bitrate,
-        "chunk_minutes": chunk_minutes,
-        "max_upload_mb": max_upload_mb,
-    }
-    thread = threading.Thread(target=worker, args=(job_id, payload), daemon=True)
-    thread.start()
+    if len(public_jobs) == 1:
+        response = dict(public_jobs[0])
+        response["jobs"] = public_jobs
+    else:
+        response = {
+            "batchId": batch_id,
+            "batchDownloadUrl": f"/api/batches/{batch_id}/download",
+            "jobs": public_jobs,
+        }
 
-    return jsonify(public_job(job)), 202
+    return jsonify(response), 202
+
+
+@app.get("/api/batches/<batch_id>")
+def get_batch(batch_id: str) -> Any:
+    with jobs_lock:
+        job_ids = batches.get(batch_id)
+        batch_jobs = [jobs[job_id] for job_id in job_ids] if job_ids else []
+    if not batch_jobs:
+        batch_jobs = recover_completed_jobs()
+        if not batch_jobs:
+            return jsonify({"error": "Batch not found."}), 404
+    return jsonify({"id": batch_id, "jobs": [public_job(job) for job in batch_jobs]})
+
+
+@app.get("/api/batches/<batch_id>/download")
+def download_batch(batch_id: str) -> Any:
+    allow_partial = request.args.get("partial") == "1"
+    with jobs_lock:
+        job_ids = batches.get(batch_id)
+        batch_jobs = [jobs[job_id] for job_id in job_ids] if job_ids else []
+    if not batch_jobs:
+        batch_jobs = recover_completed_jobs()
+
+    unfinished = [job for job in batch_jobs if job.status not in {"complete", "error"}]
+    completed = [job for job in batch_jobs if job.status == "complete" and job.output_path]
+
+    if unfinished and not allow_partial:
+        return jsonify({"error": "Batch is still running."}), 409
+    if not completed:
+        return jsonify({"error": "No completed transcripts are available."}), 404
+
+    archive = io.BytesIO()
+    used_names: set[str] = set()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for job in completed:
+            assert job.output_path is not None
+            bundle.write(
+                Path(job.output_path),
+                arcname=unique_archive_name(job.download_name, used_names),
+            )
+
+    archive.seek(0)
+    return send_file(
+        archive,
+        as_attachment=True,
+        download_name="transcripts.zip",
+        mimetype="application/zip",
+    )
 
 
 @app.get("/api/jobs/<job_id>")
 def get_job(job_id: str) -> Any:
     with jobs_lock:
         job = jobs.get(job_id)
+    if not job:
+        job = recover_completed_job(job_id)
         if not job:
             return jsonify({"error": "Job not found."}), 404
+    with jobs_lock:
         return jsonify(public_job(job))
 
 
@@ -326,11 +623,15 @@ def get_job(job_id: str) -> Any:
 def download_job(job_id: str) -> Any:
     with jobs_lock:
         job = jobs.get(job_id)
-        if not job or not job.output_path:
-            return jsonify({"error": "Transcript is not ready."}), 404
+    if not job:
+        job = recover_completed_job(job_id)
+    if not job or not job.output_path:
+        return jsonify({"error": "Transcript is not ready."}), 404
+    with jobs_lock:
         output_path = Path(job.output_path)
+        download_name = job.download_name
 
-    return send_file(output_path, as_attachment=True, download_name="transcript.txt")
+    return send_file(output_path, as_attachment=True, download_name=download_name)
 
 
 def main() -> int:

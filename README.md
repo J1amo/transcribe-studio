@@ -13,7 +13,8 @@ OpenAI-compatible Whisper API for fast cloud transcription.
 - Paste supported video links such as YouTube, X/Twitter, Bilibili, TikTok,
   Instagram, Vimeo, Dailymotion, Twitch, Reddit, and many others supported by
   `yt-dlp`.
-- Drag local video or audio files into the web app.
+- Drag one or more local video or audio files into the web app.
+- Batch local imports run in parallel and produce one `.md` transcript per source file.
 - Choose Groq transcription model:
   - `whisper-large-v3-turbo`: faster and lower cost.
   - `whisper-large-v3`: higher accuracy.
@@ -101,6 +102,55 @@ Transcribe a local file:
 ```bash
 ./transcribe-video ~/Movies/local-video.mp4
 ```
+
+## Batch Local Imports
+
+In the web app, select or drag multiple local media files at once. Each file is
+queued as its own transcription job and writes a Markdown transcript named after
+the source video, for example `meeting-recording.md`.
+
+When the batch finishes, use **Download all** to save a zip containing the
+individual Markdown files. Each completed job can also be downloaded separately.
+
+## Groq Transcription Limits
+
+The app uses Groq's OpenAI-compatible audio transcription API. Groq limits are
+organization-specific, so the exact values for your key are always the values in
+the Groq Console Limits page.
+
+As of the current Groq public docs, the general rate-limit table lists these
+conservative transcription limits for both `whisper-large-v3` and
+`whisper-large-v3-turbo`:
+
+- 20 requests per minute
+- 2,000 requests per day
+- 7,200 audio seconds per hour
+- 28,800 audio seconds per day
+
+Groq's Supported Models page separately lists Developer Plan limits of
+300 RPM / 200K ASH for `whisper-large-v3` and 400 RPM / 400K ASH for
+`whisper-large-v3-turbo`.
+
+Transcribe Studio defaults to the conservative public table values and gates
+parallel transcription requests accordingly. Override these values when your
+Groq account has higher limits:
+
+```bash
+export TRANSCRIBE_GROQ_REQUESTS_PER_MINUTE="20"
+export TRANSCRIBE_GROQ_AUDIO_SECONDS_PER_HOUR="7200"
+export TRANSCRIBE_GROQ_CONCURRENCY="20"
+export TRANSCRIBE_MAX_PARALLEL_FILES="20"
+export TRANSCRIBE_GROQ_TIMEOUT_SECONDS="180"
+export TRANSCRIBE_GROQ_MAX_RETRIES="2"
+export TRANSCRIBE_GROQ_RETRY_BACKOFF_SECONDS="3"
+```
+
+For a Developer Plan account using the default turbo model, that would usually
+mean setting request rate and concurrency to `400` and audio seconds per hour to
+`400000`, subject to the exact limits shown in your Groq Console.
+
+Groq requests are explicitly timed out and retried so one hung upload cannot
+leave a batch at `60%` forever.
 
 Choose an output file:
 

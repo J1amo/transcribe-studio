@@ -3,6 +3,7 @@
 .web-runs/
 __pycache__/
 logs/
+.DS_Store
 .env
 *.key
 cookies.txt
@@ -20,3 +21,17 @@ cookies.txt
 *.srt
 *.vtt
 transcript*.txt
+
+# Local Codex / agent state.
+.agents/
+.ai-agent-tools/
+.beads/
+.codegraph/
+.codex-quarantine/
+.cursor/
+reports/codex/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
